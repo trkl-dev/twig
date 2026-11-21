@@ -3,147 +3,20 @@ package cmd
 
 import (
 	"bytes"
+	"cmp"
+	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
-	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/trkl-dev/twig/config"
+	"github.com/trkl-dev/twig/utils"
 )
-
-// MaxDepth caps how many levels below a project root the walk descends
-// looking for repos.
-var MaxDepth = 5
-
-// ponytail: package-level perf counters, fine for a one-shot CLI.
-// Atomic: runCmdIn runs from concurrent goroutines. gitTotal is summed
-// across goroutines, so it can exceed wall time.
-var (
-	gitTotal atomic.Int64 // nanoseconds
-	gitCount atomic.Int64
-)
-
-func runCmdIn(dir, name string, args ...string) (string, error) {
-	cmd := exec.Command(name, args...)
-	cmd.Dir = dir
-	start := time.Now()
-	out, err := cmd.CombinedOutput()
-	took := time.Since(start)
-	gitTotal.Add(int64(took))
-	gitCount.Add(1)
-	slog.Debug("ran command", "command", cmd.String(), "dir", dir, "took", took)
-	return string(out), err
-}
-
-// branchLines runs `git branch -a` in a repo and formats fzf input lines.
-func branchLines(repoName, repoPath string) []string {
-	out, err := runCmdIn(repoPath, "git", "branch", "-a", "--format=%(refname:short)%09%(if)%(worktreepath)%(then)wt%(end)")
-	if err != nil {
-		slog.Warn("failed to list branches", "repo", repoName, "err", err)
-		return nil
-	}
-
-	type remoteBranch struct {
-		name  string
-		hasWt bool
-	}
-	var remoteBranches []remoteBranch
-	localSet := map[string]bool{}
-	var lines []string
-
-	for raw := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
-		b, wtFlag, _ := strings.Cut(raw, "\t")
-		b = strings.TrimSpace(b)
-		if b == "" || b == "origin" {
-			continue
-		}
-		hasWt := wtFlag == "wt"
-		if strings.HasPrefix(b, "origin/") {
-			remoteBranches = append(remoteBranches, remoteBranch{b, hasWt})
-		} else {
-			display := b
-			if hasWt {
-				display += " (wt)"
-			}
-			localSet[b] = true
-			slog.Debug("branch found", "branch", b)
-			lines = append(lines, fmt.Sprintf("%s\t%s\t%s\t%s", repoName, b, display, repoPath))
-		}
-	}
-
-	for _, rb := range remoteBranches {
-		short := strings.TrimPrefix(rb.name, "origin/")
-		if localSet[short] {
-			continue
-		}
-		display := short + " (r)"
-		if rb.hasWt {
-			display += ", wt"
-		}
-		slog.Debug("branch found", "branch", rb.name)
-		lines = append(lines, fmt.Sprintf("%s\t%s\t%s\t%s", repoName, rb.name, display, repoPath))
-	}
-
-	return lines
-}
-
-type repoRef struct{ name, path string }
-
-// findRepos walks ProjectDirs and returns every git repo found.
-func findRepos() []repoRef {
-	var repos []repoRef
-	for _, projectDir := range config.Cfg.ProjectDirs {
-		root := os.ExpandEnv(projectDir)
-		fileSystem := os.DirFS(root)
-		walkStart := time.Now()
-		entries := 0
-		fs.WalkDir(fileSystem, ".", func(path string, d fs.DirEntry, err error) error {
-			entries++
-
-			if err != nil || !d.IsDir() {
-				return nil
-			}
-			if d.Name() == ".git" {
-				return fs.SkipDir
-			}
-			gitPath := filepath.Join(root, path, ".git")
-			gitDirInfo, err := os.Stat(gitPath)
-
-			if err != nil {
-				// not a repo; don't descend past MaxDepth
-				if strings.Count(path, "/")+1 >= MaxDepth {
-					return fs.SkipDir
-				}
-				return nil
-			}
-
-			if !gitDirInfo.IsDir() {
-				slog.Debug("skipping worktree", "path", gitPath)
-				return fs.SkipDir
-			}
-
-			repoPath := filepath.Join(root, path)
-			repoName := d.Name()
-			if path == "." {
-				repoName = filepath.Base(root)
-			}
-
-			slog.Debug("repo found", "repo", repoName, "path", repoPath)
-			repos = append(repos, repoRef{repoName, repoPath})
-
-			return fs.SkipDir
-		})
-		slog.Debug("walk done", "root", root, "entries", entries, "took", time.Since(walkStart))
-	}
-	return repos
-}
 
 var rootCmd = &cobra.Command{
 	Use:   "twig",
@@ -161,61 +34,103 @@ and drops you into the directory.`,
 		return nil
 	},
 	Run: func(cmd *cobra.Command, args []string) {
-		runStart := time.Now()
-		repos := findRepos()
-
-		gitStart := time.Now()
-		results := make([][]string, len(repos)) // indexed → deterministic order
-		var wg sync.WaitGroup
-		for i, r := range repos {
-			wg.Go(func() {
-				results[i] = branchLines(r.name, r.path)
-			})
-		}
-		wg.Wait()
-		gitWall := time.Since(gitStart)
-
-		var lines []string
-		for _, ls := range results {
-			lines = append(lines, ls...)
-		}
-
-		// git_total sums concurrent goroutines, so it can exceed git_wall
-		slog.Debug("perf summary",
-			"total_to_fzf", time.Since(runStart),
-			"git_wall", gitWall,
-			"git_total", time.Duration(gitTotal.Load()),
-			"git_cmds", gitCount.Load(),
-			"repos", len(repos),
-			"branches", len(lines),
-		)
-
-		if len(lines) == 0 {
-			fmt.Println("No branches found")
-			return
-		}
-
+		// Start the fzf process, and asynchronously pass in the contents through stdin as
+		// the repos/branches are found
 		fzfArgs := []string{
 			"fzf",
+			"--bind", "ctrl-a:reload(go run . --all)",  // Not sure how to hook this into the stdin of the original process
+			"--exact",
 			"--popup", "center,80%",
 			"--prompt=branch > ",
 			"--delimiter=\t",
-			"--with-nth=1,3",
+			"--with-nth=1,3", // FIXME: This slows down fzf. I don't think it is necessary
 			"--tabstop=24",
 			"--header=REPO \tBRANCH (r = remote, wt = worktree)",
 		}
 		fzf := exec.Command(fzfArgs[0], fzfArgs[1:]...)
-		fzf.Stdin = strings.NewReader(strings.Join(lines, "\n"))
 		fzf.Stderr = os.Stderr
+		stdin, err := fzf.StdinPipe()
+		if err != nil {
+			panic(err)
+		}
+		var stdout bytes.Buffer
+		fzf.Stdout = &stdout
 
-		var buf bytes.Buffer
-		fzf.Stdout = &buf
-
-		if err := fzf.Run(); err != nil {
-			os.Exit(0)
+		err = fzf.Start()
+		if err != nil {
+			panic(err)
 		}
 
-		selected := strings.TrimSpace(buf.String())
+		all, err := cmd.Flags().GetBool("all")
+		if err != nil {
+			slog.Error("Error reading 'all' flag from Cobra", "err", err)
+			return
+		}
+		var repos []utils.Repo
+		if all {
+			// This could prob be async?
+			repos = utils.FindRepos()
+		} else {
+			repoPath := ""
+			repoName := ""
+			repos = []utils.Repo{
+				{
+					Path: repoPath,
+					Name: repoName,
+				},
+			}
+		}
+
+		var wg sync.WaitGroup
+		// We know that we will have at _least_ 1 branch per repo found, so may as well pre-allocate for that
+		c := make(chan utils.Branch, 100)
+
+		for _, r := range repos {
+			wg.Go(func() {
+				utils.Branches(r.Path, c)
+			})
+		}
+
+		// Wait on all the goroutines to complete and close the channel
+		go func() {
+			wg.Wait()
+			close(c)
+		}()
+
+		for branch := range c {
+			// Binary search for repoName given the repo path
+			idx, found := slices.BinarySearchFunc(repos, branch.RepoPath, func(r utils.Repo, t string) int {
+				return cmp.Compare(r.Path, t)
+			})
+			if !found {
+				panic("impossible")
+			}
+			repo := repos[idx]
+
+			_, err = stdin.Write(fmt.Appendf(nil, "%s\t%s\t%s\t%s\n", repo.Name, branch.Name, branch.Display(), repo.Path))
+			if err != nil {
+				panic(err)
+			}
+		}
+
+		err = stdin.Close()
+		if err != nil {
+			panic(err)
+		}
+
+		err = fzf.Wait()
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			if exitErr.ExitCode() == 130 {
+				slog.Debug("User exited fzf without making selection")
+			} else {
+				slog.Error("Error during fzf command", "err", exitErr)
+			}
+			return
+		}
+
+		slog.Debug("branch chosen", "selection", stdout.String())
+		selected := strings.TrimSpace(stdout.String())
 		parts := strings.SplitN(selected, "\t", 4)
 		if len(parts) < 4 {
 			os.Exit(0)
@@ -223,61 +138,19 @@ and drops you into the directory.`,
 		repoName, fullBranch, repoPath := parts[0], parts[1], parts[3]
 		_ = strings.TrimPrefix(fullBranch, "origin/")
 
-		wtPath, err := ensureWorktree(repoPath, repoName, fullBranch)
+		wtPath, err := utils.EnsureWorktree(repoPath, repoName, fullBranch)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 
-		// stdout used to change directory
+		// print to stdout which is used to change directory
 		fmt.Println(wtPath)
 	},
 }
 
-
-// worktreeTarget is where twig places the worktree for a repo's branch.
-func worktreeTarget(repoName, branch string) string {
-	return filepath.Join(os.Getenv("HOME"), ".twig", "worktrees", repoName,
-		strings.ReplaceAll(branch, "/", "-"))
-}
-
-// ensureWorktree returns the path where localBranch is checked out, creating
-// a worktree under ~/.twig/worktrees/<repo>/ if it isn't checked out anywhere.
-func ensureWorktree(repoPath, repoName, fullBranch string) (string, error) {
-	localBranch := strings.TrimPrefix(fullBranch, "origin/")
-
-	out, err := runCmdIn(repoPath, "git", "worktree", "list", "--porcelain")
-	if err != nil {
-		return "", fmt.Errorf("git worktree list failed in %s: %s", repoPath, out)
-	}
-	var curPath string
-	for line := range strings.SplitSeq(out, "\n") {
-		if p, ok := strings.CutPrefix(line, "worktree "); ok {
-			curPath = p
-		} else if b, ok := strings.CutPrefix(line, "branch "); ok {
-			if strings.TrimPrefix(b, "refs/heads/") == localBranch {
-				slog.Debug("branch already checked out", "branch", localBranch, "path", curPath)
-				return curPath, nil
-			}
-		}
-	}
-
-	target := worktreeTarget(repoName, localBranch)
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return "", err
-	}
-
-	args := []string{"worktree", "add", target}
-	if strings.HasPrefix(fullBranch, "origin/") {
-		args = append(args, "-b", localBranch, fullBranch)
-	} else {
-		args = append(args, localBranch)
-	}
-	if out, err := runCmdIn(repoPath, "git", args...); err != nil {
-		return "", fmt.Errorf("git worktree add failed: %s", out)
-	}
-	slog.Debug("worktree created", "branch", localBranch, "path", target)
-	return target, nil
+func init() {
+	rootCmd.Flags().BoolP("all", "a", false, "Search all repos.")
 }
 
 // Execute runs the root command. Called by main.
