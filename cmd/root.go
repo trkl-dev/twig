@@ -4,7 +4,9 @@ package cmd
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"slices"
@@ -32,13 +34,55 @@ and drops you into the directory.`,
 		return nil
 	},
 	Run: func(cmd *cobra.Command, args []string) {
-		// This could prob be async?
-		repos := utils.FindRepos()
+		// Start the fzf process, and asynchronously pass in the contents through stdin as
+		// the repos/branches are found
+		fzfArgs := []string{
+			"fzf",
+			"--bind", "ctrl-a:reload(go run . --all)",  // Not sure how to hook this into the stdin of the original process
+			"--exact",
+			"--popup", "center,80%",
+			"--prompt=branch > ",
+			"--delimiter=\t",
+			"--with-nth=1,3", // FIXME: This slows down fzf. I don't think it is necessary
+			"--tabstop=24",
+			"--header=REPO \tBRANCH (r = remote, wt = worktree)",
+		}
+		fzf := exec.Command(fzfArgs[0], fzfArgs[1:]...)
+		fzf.Stderr = os.Stderr
+		stdin, err := fzf.StdinPipe()
+		if err != nil {
+			panic(err)
+		}
+		var stdout bytes.Buffer
+		fzf.Stdout = &stdout
+
+		err = fzf.Start()
+		if err != nil {
+			panic(err)
+		}
+
+		all, err := cmd.Flags().GetBool("all")
+		if err != nil {
+			slog.Error("Error reading 'all' flag from Cobra", "err", err)
+			return
+		}
+		var repos []utils.Repo
+		if all {
+			// This could prob be async?
+			repos = utils.FindRepos()
+		} else {
+			repoPath := ""
+			repoName := ""
+			repos = []utils.Repo{
+				{
+					Path: repoPath,
+					Name: repoName,
+				},
+			}
+		}
 
 		var wg sync.WaitGroup
 		// We know that we will have at _least_ 1 branch per repo found, so may as well pre-allocate for that
-		branches := make([]string, 0, len(repos))
-		fmt.Printf("repos: %v\n", repos)
 		c := make(chan utils.Branch, 100)
 
 		for _, r := range repos {
@@ -62,39 +106,31 @@ and drops you into the directory.`,
 				panic("impossible")
 			}
 			repo := repos[idx]
-			branches = append(branches, fmt.Sprintf("%s\t%s\t%s\t%s", repo.Name, branch.Name, branch.Display(), repo.Path))
+
+			_, err = stdin.Write(fmt.Appendf(nil, "%s\t%s\t%s\t%s\n", repo.Name, branch.Name, branch.Display(), repo.Path))
+			if err != nil {
+				panic(err)
+			}
 		}
 
-		slices.Sort(branches)
+		err = stdin.Close()
+		if err != nil {
+			panic(err)
+		}
 
-
-		if len(branches) == 0 {
-			fmt.Println("No branches found")
+		err = fzf.Wait()
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			if exitErr.ExitCode() == 130 {
+				slog.Debug("User exited fzf without making selection")
+			} else {
+				slog.Error("Error during fzf command", "err", exitErr)
+			}
 			return
 		}
 
-		fzfArgs := []string{
-			"fzf",
-			"--exact",
-			"--popup", "center,80%",
-			"--prompt=branch > ",
-			"--delimiter=\t",
-			"--with-nth=1,3",
-			"--tabstop=24",
-			"--header=REPO \tBRANCH (r = remote, wt = worktree)",
-		}
-		fzf := exec.Command(fzfArgs[0], fzfArgs[1:]...)
-		fzf.Stdin = strings.NewReader(strings.Join(branches, "\n"))
-		fzf.Stderr = os.Stderr
-
-		var buf bytes.Buffer
-		fzf.Stdout = &buf
-
-		if err := fzf.Run(); err != nil {
-			os.Exit(0)
-		}
-
-		selected := strings.TrimSpace(buf.String())
+		slog.Debug("branch chosen", "selection", stdout.String())
+		selected := strings.TrimSpace(stdout.String())
 		parts := strings.SplitN(selected, "\t", 4)
 		if len(parts) < 4 {
 			os.Exit(0)
@@ -108,9 +144,13 @@ and drops you into the directory.`,
 			os.Exit(1)
 		}
 
-		// stdout used to change directory
+		// print to stdout which is used to change directory
 		fmt.Println(wtPath)
 	},
+}
+
+func init() {
+	rootCmd.Flags().BoolP("all", "a", false, "Search all repos.")
 }
 
 // Execute runs the root command. Called by main.

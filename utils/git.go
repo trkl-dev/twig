@@ -137,6 +137,7 @@ var MaxDepth = 5
 
 // findRepos walks ProjectDirs and returns every git repo found.
 func FindRepos() []Repo {
+	slog.Debug("Collecting repos...")
 	var repos []Repo
 	for _, projectDir := range config.Cfg.ProjectDirs {
 		root := os.ExpandEnv(projectDir)
@@ -194,6 +195,7 @@ func FindRepos() []Repo {
 		return cmp.Compare(a.Path, b.Path)
 	})
 
+	slog.Debug("Repos collected.", "repos", repos)
 	return repos
 }
 
